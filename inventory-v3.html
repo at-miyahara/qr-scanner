@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>QR連続スキャン｜社内備品システム</title>
+<link rel="icon" href="inventory-box.png">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0b1220;color:#f8fafc;font:15px/1.5 system-ui,sans-serif}
+main{max-width:520px;margin:auto;padding:calc(8px + env(safe-area-inset-top)) 16px calc(18px + env(safe-area-inset-bottom))}
+header,nav,li,section{display:flex;align-items:center;gap:10px}
+header{height:52px}
+h1{font-size:18px;margin:0 auto 0 0}
+button{font:inherit;font-weight:600;color:white;background:#23334b;border:1px solid #41526b;border-radius:12px;min-height:44px;padding:0 14px;cursor:pointer}
+button[aria-pressed=true]{background:#c5dfff;color:#10213c}
+button:disabled{opacity:.55}
+#view{position:relative;background:#03070f;isolation:isolate;border-radius:18px;overflow:hidden;height:min(46vh,480px);height:min(46dvh,480px);min-height:210px}
+video{width:100%;height:100%;object-fit:cover}
+#frame{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);border-radius:16px;box-shadow:0 0 0 500px #03071280}
+svg{width:100%;height:100%;display:block}
+#cover{position:absolute;inset:0;text-align:center;place-content:center;background:#111e33;padding:22px}
+#start,#finish{background:#2563eb;border:0}
+nav{justify-content:center;margin:10px 0;gap:6px;flex-wrap:wrap}
+nav:empty{display:none}
+nav button{padding:0 11px;font-size:14px}
+section{justify-content:space-between;margin:12px 0;padding:13px 14px;border-radius:12px;background:#1b2b44;min-height:76px}
+#message{font-weight:700}
+#name,li span{overflow-wrap:anywhere}
+#name{font-size:14px}
+#total{white-space:nowrap;font-size:13px;text-align:center}
+#count{font-size:22px;display:block;line-height:1.1;font-variant-numeric:tabular-nums}
+.added{color:#73efbe}.error{color:#ffaba7}.duplicate{color:#ffda79}
+section.added{background:#073e36}section.error{background:#502128}section.duplicate{background:#493615}
+#finish{width:100%;height:50px}
+h2{font-size:14px;color:#adbed7;margin:20px 0 6px}
+ol{padding:0;margin:0}
+li{padding:10px 0;border-top:1px solid #29374f}
+li span{flex:1;color:white}small,time{font-size:13px}small{display:block;color:inherit}time{color:#adbed7}
+</style>
+<main>
+<header><img src="inventory-box.png" width="26" alt=""><h1>QR連続スキャン</h1><button id="sound" aria-pressed="false">音 オフ</button></header>
+<div id="view">
+<video muted playsinline autoplay></video>
+<div id="frame" hidden><svg viewBox="0 0 100 100" fill="none" stroke="#fff" stroke-width="2.3">
+<path d="M1.5 24V7Q1.5 1.5 7 1.5H24 M76 1.5H93Q98.5 1.5 98.5 7V24 M98.5 76V93Q98.5 98.5 93 98.5H76 M24 98.5H7Q1.5 98.5 1.5 93V76"/>
+</svg></div>
+<div id="cover"><p id="hint">備品管理システムに接続しています…</p><button id="start" hidden>スキャンを開始</button></div>
+</div>
+<nav aria-label="カメラ設定"></nav>
+<section aria-live="polite"><div><div id="message">QRコードを枠に合わせてください</div><div id="name"></div></div>
+<div id="total">カート<b id="count">–</b></div></section>
+<button id="finish">終了してカートに戻る</button>
+<h2>直近の読み取り</h2>
+<ol><li>まだ読み取りはありません</li></ol>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js" crossorigin="anonymous" integrity="sha384-b5Ya4Bq3qCyz39m2ISh+4DxjAIljdeFwK/BsXLuj9gugaNwAcj/ia15fxNZL9Nlx"></script>
+<script>
+'use strict';
+const $ = selector => document.querySelector(selector);
+const video = $('video'), frame = $('#frame'), start = $('#start');
+const params = new URLSearchParams(location.hash.slice(1));
+const token = params.get('token'), origin = params.get('origin'), parentTab = window.opener;
+const canvas = document.createElement('canvas');
+const ctx = canvas.getContext('2d', { willReadFrequently: true });
+let stream, generation = 0, loop, timer, seq = 0, pending, connected = false;
+let sound, audible = false, finished = false, lastSeen = new Map();
+const instruction = '備品管理システムの「QRで追加」から開き直してください。';
+
+function overlay(text, action) {
+  $('#cover').hidden = false;
+  $('#hint').textContent = text;
+  start.hidden = !action;
+  start.textContent = action || '';
+}
+function stopCamera() {
+  generation++;
+  clearTimeout(loop);
+  stream?.getTracks().forEach(track => track.stop());
+  stream = null;
+  video.srcObject = null;
+  frame.hidden = true;
+  $('nav').replaceChildren();
+}
+function disconnect() {
+  stopCamera();
+  clearTimeout(timer);
+  connected = false;
+  pending = null; $("#finish").disabled = false;
+  overlay('通信を確認できません。カートを確認し、' + instruction, '再接続');
+}
+function send(data) {
+  if (!parentTab || parentTab.closed) return disconnect();
+  parentTab.postMessage({ ...data, token }, origin);
+}
+function connect() {
+  if (!parentTab || !token || !/^https:\/\/(?:script\.google\.com|[a-z0-9-]+\.googleusercontent\.com)$/.test(origin)) {
+    return overlay(instruction);
+  }
+  overlay('備品管理システムに接続しています…');
+  clearTimeout(timer);
+  timer = setTimeout(disconnect, 8000);
+  send({ type: 'QR_READY' });
+}
+
+function feedback(data) {
+  const label = [data.name, data.id].filter(Boolean).join(' · ');
+  const mark = { added: '✓', duplicate: '−', error: '!' }[data.status];
+  $('section').className = data.status;
+  $('#message').textContent = mark + ' ' + data.message;
+  $('#name').textContent = label;
+  const row = document.createElement('li');
+  row.className = data.status;
+  const detail = document.createElement('span'), time = document.createElement('time');
+  detail.textContent = label || data.message;
+  if (label) detail.appendChild(document.createElement('small')).textContent = data.message;
+  time.textContent = new Date().toTimeString().slice(0, 8);
+  row.append(mark, detail, time);
+  const list = $('ol');
+  if (!list.querySelector('time')) list.replaceChildren();
+  list.prepend(row);
+  if (list.children.length > 8) list.lastChild.remove();
+  navigator.vibrate?.(data.status === 'error' ? [60,50,60] : data.status === 'added' ? 45 : 15);
+  if (audible && sound) {
+    const tone = sound.createOscillator(), gain = sound.createGain();
+    tone.frequency.value = { added: 960, duplicate: 550, error: 220 }[data.status];
+    gain.gain.value = 0.075;
+    tone.connect(gain).connect(sound.destination);
+    tone.start();
+    tone.stop(sound.currentTime + (data.status === 'error' ? 0.24 : 0.1));
+  }
+}
+$('#sound').onclick = async () => {
+  try {
+    sound ||= new (window.AudioContext || window.webkitAudioContext)();
+    await sound.resume();
+    audible = !audible;
+    $('#sound').setAttribute('aria-pressed', String(audible));
+    $('#sound').textContent = audible ? '音 オン' : '音 オフ';
+  } catch { $('#sound').textContent = '音 非対応'; }
+};
+window.addEventListener('message', event => {
+  const data = event.data;
+  if (event.source !== parentTab || event.origin !== origin || data?.token !== token || finished) return;
+  if (data.type === 'QR_CONNECTED' && !connected) {
+    clearTimeout(timer);
+    connected = true;
+    $('#count').textContent = data.count;
+    overlay('カメラを使用して機材を追加します', 'スキャンを開始');
+  } else if (data.type === 'QR_RESULT' && pending && data.seq === pending.seq) {
+    clearTimeout(timer);
+    pending = null; $("#finish").disabled = false;
+    $('#count').textContent = data.count;
+    feedback(data);
+  }
+});
+
+function read(raw) {
+  let uuid = raw.trim();
+  try { uuid = new URL(uuid).searchParams.get('item') || ''; }
+  catch { if (uuid.includes('item=')) uuid = new URLSearchParams(uuid.split('?').pop()).get('item') || ''; }
+  const now = performance.now();
+  const previous = lastSeen.get(uuid);
+  lastSeen.set(uuid, now);
+  if (previous !== undefined && now - previous < 1200) return;
+  for (const [key, seen] of lastSeen) if (now - seen > 10000) lastSeen.delete(key);
+  if (!uuid || uuid.length > 128) return feedback({ status: 'error', message: '機材のQRコードを読み取ってください' });
+  $("#finish").disabled = true;
+  pending = { type: 'QR_SCAN', seq: ++seq, uuid };
+  $('section').className = '';
+  $('#message').textContent = 'カートを確認しています…';
+  $('#name').textContent = '';
+  timer = setTimeout(disconnect, 8000);
+  send(pending);
+}
+
+// object-fit: cover の表示倍率を戻し、枠の内側だけを最大512pxで解析。
+function scan(id) {
+  if (id !== generation) return;
+  if (parentTab.closed) return disconnect();
+  const w = video.videoWidth, h = video.videoHeight;
+  const vw = video.clientWidth, vh = video.clientHeight;
+  if (!pending && video.readyState >= 2 && w && h && vw && vh) {
+    const side = Math.round(Math.min(vw, vh) * 0.82);
+    frame.style.width = frame.style.height = side + 'px';
+    frame.hidden = false;
+    const crop = side / Math.max(vw / w, vh / h);
+    const size = Math.min(512, Math.round(crop));
+    if (canvas.width !== size) canvas.width = canvas.height = size;
+    ctx.drawImage(video, (w-crop)/2, (h-crop)/2, crop, crop, 0, 0, size, size);
+    const code = jsQR(ctx.getImageData(0,0,size,size).data, size, size, { inversionAttempts: 'dontInvert' });
+    if (code) read(code.data);
+  }
+  loop = setTimeout(() => scan(id), 140);
+}
+
+async function controls(track, id) {
+  const caps = track.getCapabilities?.() || {};
+  let settings = {};
+  const buttons = [];
+  async function apply(change) {
+    const next = { ...settings, ...change };
+    buttons.forEach(b => b.disabled = true);
+    try {
+      await track.applyConstraints({ advanced: [next] });
+      settings = next;
+    } catch { /* 利用できない設定は直前の状態に戻す */ }
+    const actual = track.getSettings();
+    buttons.forEach(b => {
+      b.disabled = false;
+      b.setAttribute('aria-pressed', String(actual[b.key] === b.value));
+    });
+  }
+  function option(label, key, value) {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.key = key;
+    b.value = value;
+    b.onclick = () => apply({ [key]: key === 'torch' ? !track.getSettings().torch : value });
+    buttons.push(b);
+  }
+  if (caps.focusMode?.includes('continuous')) await apply({ focusMode: 'continuous' });
+  if (id !== generation) return;
+  if (caps.zoom) {
+    const {min, max, step} = caps.zoom;
+    const choices = [1,1.5,2,3].filter(z => z >= min && z <= max &&
+      (!step || Math.abs((z-min)/step - Math.round((z-min)/step)) < 0.001));
+    choices.forEach(z => option(z + '×', 'zoom', z));
+    if (choices.length) await apply({ zoom: choices.includes(1.5) ? 1.5 : choices[0] });
+  }
+  if (caps.torch) option('ライト', 'torch', true);
+  if (id === generation) $('nav').replaceChildren(...buttons);
+}
+
+async function begin() {
+  if (!connected) return connect();
+  if (!window.jsQR) return overlay('読み取り機能を取得できません。通信環境を確認し、ページを再読み込みしてください。');
+  stopCamera();
+  const id = generation;
+  overlay('カメラを起動しています…');
+  try {
+    const source = await navigator.mediaDevices.getUserMedia({ video: {
+      facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 }
+    } });
+    if (id !== generation) return source.getTracks().forEach(track => track.stop());
+    stream = source;
+    const track = stream.getVideoTracks()[0];
+    track.onended = () => { if (id === generation) pause(); };
+    video.srcObject = stream;
+    await video.play();
+    if (id !== generation) return;
+    $('#cover').hidden = true;
+    controls(track, id).catch(() => {});
+    scan(id);
+  } catch (error) {
+    if (id !== generation) return;
+    stopCamera();
+    overlay(error.name === 'NotAllowedError' ? 'ブラウザでカメラの使用を許可してください。' :
+      'カメラを起動できません。他のアプリで使用中でないか確認してください。', 'もう一度試す');
+  }
+}
+function pause() {
+  stopCamera();
+  if (connected && !finished) overlay('カメラを停止しました', '再開する');
+}
+start.onclick = begin;
+document.addEventListener('visibilitychange', () => { if (document.hidden) pause(); });
+window.addEventListener('pagehide', pause);
+$('#finish').onclick = () => {
+  if (pending) return;
+  finished = true;
+  stopCamera();
+  clearTimeout(timer);
+  overlay('スキャンを終了しました。このタブを閉じてください。');
+  parentTab?.focus();
+  window.close();
+};
+connect();
+</script>
+</html>
